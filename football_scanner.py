@@ -6,13 +6,14 @@ import csv, io, json, math, re, unicodedata
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import requests
+import indicators as ind
 from concurrent.futures import ThreadPoolExecutor
 
 GAMMA = "https://gamma-api.polymarket.com"
 # football-data.co.uk divisions
 MAIN = "E0 E1 E2 E3 EC SC0 SC1 SC2 SC3 D1 D2 I1 I2 SP1 SP2 F1 F2 N1 B1 P1 T1 G1".split()
 EXTRA = "ARG AUT BRA CHN DNK FIN IRL JPN MEX NOR POL ROU RUS SWE SWZ USA".split()
-SEASONS = ["2526", "2627"]
+SEASONS = ["2425", "2526", "2627"]
 DAYS_AHEAD = 7
 MIN_EDGE = 0.05      # model probability minus total cost
 MAX_EDGE = 0.15      # above this: usually missing news or model error
@@ -94,7 +95,7 @@ def load_league(code):
                     if x.get("HTHG"):
                         ht.append((*key, int(x["HTHG"]), int(x["HTAG"])))
     else:
-        since = datetime.now() - timedelta(days=730)
+        since = datetime.now() - timedelta(days=1100)
         for x in read_csv(f"{base}new/{code}.csv"):
             if x.get("HG") and parse_date(x["Date"]) > since:
                 ft.append((parse_date(x["Date"]), x["Home"], x["Away"], int(x["HG"]), int(x["AG"])))
@@ -104,7 +105,9 @@ def load_models():
     def one(code):
         try:
             ft, ht = load_league(code)
-            return code, {"ft": fit(ft), "ht": fit(ht) if ht else None}
+            model = {"ft": fit(ft), "ht": fit(ht) if ht else None, "rows": ft}
+            model["xg"] = ind.load_xg(code, match_team, model["ft"]["att"])
+            return code, model
         except Exception as ex:
             print(f"{code}: {ex!r}")
             return code, None
@@ -122,9 +125,9 @@ def find_league(names, models):
                 best = (score, code, teams)
     return best[1:] if best else None
 
-def matrix(m, home, away, rho):
-    lh = m["mh"] * m["att"][home] * m["dfn"][away]
-    la = m["ma"] * m["att"][away] * m["dfn"][home]
+def matrix(m, home, away, rho, factor=1.0):
+    lh = m["mh"] * m["att"][home] * m["dfn"][away] * factor
+    la = m["ma"] * m["att"][away] * m["dfn"][home] / factor
     pois = lambda k, l: math.exp(-l) * l ** k / math.factorial(k)
     out = {}
     for i in range(11):
@@ -222,7 +225,7 @@ def fetch_events():
             break
     return events
 
-def scan(models, events):
+def scan(models, events, weights=ind.WEIGHTS):
     """Returns (matches, bets, unmatched titles)."""
     games = {}
     for e in events:
@@ -230,7 +233,7 @@ def scan(models, events):
         if len(re.split(r"\s+vs\.?\s+", title)) == 2:
             games.setdefault(title, []).append(e)
     matches, bets, unmatched = [], [], []
-    now = datetime.now(timezone.utc)
+    now, values = datetime.now(timezone.utc), ind.load_values()
     for title, group in games.items():
         names = re.split(r"\s+vs\.?\s+", title)
         excluded = re.search(r"\b(W|WFC|Women|Femenino|U\d\d|II)\b", title)
@@ -243,9 +246,10 @@ def scan(models, events):
         if min(model["ft"]["games"][h], model["ft"]["games"][a]) < MIN_GAMES:
             unmatched.append(title)
             continue
-        ft = matrix(model["ft"], h, a, RHO)
-        ht = matrix(model["ht"], h, a, 0) if model["ht"] and h in model["ht"]["att"] and a in model["ht"]["att"] else None
-        row = {"match": title, "league": code, "data teams": f"{h} / {a}", "start": None,
+        factor, info = ind.analyse(model, code, h, a, values, weights)
+        ft = matrix(model["ft"], h, a, RHO, factor)
+        ht = matrix(model["ht"], h, a, 0, factor) if model["ht"] and h in model["ht"]["att"] and a in model["ht"]["att"] else None
+        row = {"info": info, "match": title, "league": code, "data teams": f"{h} / {a}", "start": None,
                "url": "https://polymarket.com/event/" + min((e["slug"] for e in group), key=len)}
         for e in group:
             for mk in e.get("markets", []):
