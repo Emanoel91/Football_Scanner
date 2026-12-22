@@ -2,6 +2,7 @@
 import pandas as pd
 import streamlit as st
 import football_scanner as s
+import indicators as ind
 
 st.set_page_config(page_title="Football Value Scanner", page_icon="⚽", layout="wide")
 s.DAYS_AHEAD = 14  # fetch window; narrowed by the filter below
@@ -12,8 +13,8 @@ def models():
     return s.load_models()
 
 @st.cache_data(ttl=120, show_spinner="Scanning Polymarket...")
-def scan():
-    return s.scan(models(), s.fetch_events())
+def scan(weights):
+    return s.scan(models(), s.fetch_events(), dict(weights))
 
 st.title("⚽ Football Value Scanner")
 c = st.columns(4)
@@ -28,8 +29,12 @@ only_value = c[2].checkbox("Value only")
 if c[2].button("Refresh"):
     st.cache_data.clear()
 
+with st.expander("Indicator weights (0 = off, not backtested)"):
+    cols = st.columns(len(ind.WEIGHTS))
+    weights = tuple((k, col.slider(k, 0.0, 0.2, v, 0.01)) for col, (k, v) in zip(cols, ind.WEIGHTS.items()))
+
 try:
-    matches, bets, unmatched = scan()
+    matches, bets, unmatched = scan(weights)
 except Exception as ex:
     st.error(f"Scan failed: {ex!r}")
     st.stop()
@@ -57,6 +62,7 @@ for m in filter(keep, matches):
                  "best bet": f"{b['type']} · {b['bet']}" if b else "—",
                  "at": b["price"] if b else None, "edge": b["edge"] if b else None,
                  "max stake $": b["stake"] * bankroll if b else None,
+                 **{k: m["info"][k] for k in ("rank", "form", "xGD/game", "value €m", "home adj %")},
                  "data teams": m["data teams"], "url": b["url"] if b else m["url"]})
 
 def show(data):
@@ -75,6 +81,17 @@ st.subheader(f"Matches ({len(rows)})")
 if rows:
     rows.sort(key=lambda r: -1 if r["edge"] is None else r["edge"], reverse=True)
     show(rows)
+if rows:
+    st.subheader("Match details (home - away)")
+    pick = st.selectbox("Match", [r["match"] for r in rows])
+    info = next(m["info"] for m in matches if m["match"] == pick)
+    left, right = st.columns(2)
+    left.write("Recent results")
+    left.dataframe(info["recent"], hide_index=True)
+    right.write("Head to head")
+    right.dataframe(info["h2h"], hide_index=True)
+    right.write("Effect of each indicator on the home side (%), before the ±20% cap")
+    right.dataframe([info["signals"]], hide_index=True)
 st.subheader(f"All value bets ({len(good)})")
 if good:
     if good[0]["edge"] > s.MAX_EDGE:
