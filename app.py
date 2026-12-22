@@ -1,96 +1,88 @@
-"""Streamlit dashboard for the football value scanner (read-only)."""
+"""Single-page Streamlit dashboard for the football value scanner (read-only)."""
 import pandas as pd
 import streamlit as st
 import football_scanner as s
 
 st.set_page_config(page_title="Football Value Scanner", page_icon="⚽", layout="wide")
-# Collect every priced market; filtering happens in the UI.
-s.MIN_EDGE, s.MAX_SPREAD, s.DAYS_AHEAD = -1.0, 1.0, 14
-NAMES = {"epl": "Premier League", "lal": "La Liga", "bun": "Bundesliga",
-         "sea": "Serie A", "fl1": "Ligue 1"}
+s.DAYS_AHEAD = 14  # fetch window; narrowed by the filter below
+TYPES = ["1X2", "Spread", "Total", "Half-time", "BTTS", "Team total"]
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def model_for(div):
-    return s.fit(s.load_results(div))
+@st.cache_resource(ttl=6 * 3600, show_spinner="Loading league data...")
+def models():
+    return s.load_models()
 
-@st.cache_data(ttl=120, show_spinner="Scanning markets...")
-def scan(codes):
-    rows, errors = [], []
-    try:
-        sports = {x["sport"]: x for x in s.get("/sports")}
-    except Exception as ex:
-        return [], [f"Polymarket: {ex}"]
-    for code in codes:
-        try:
-            model, offset = model_for(s.LEAGUES[code]), 0
-            while True:
-                page = s.get("/events", series_id=sports[code]["series"],
-                             closed="false", limit=100, offset=offset)
-                for event in page:
-                    rows += [{**r, "league": NAMES[code]} for r in s.evaluate(event, model)]
-                offset += len(page)
-                if len(page) < 100:
-                    break
-        except Exception as ex:
-            errors.append(f"{NAMES[code]}: {ex!r}")
-    return rows, errors
-
-def table(df):
-    view = df[["league", "start", "match", "bet", "price", "model", "edge", "spread", "stake_usd", "url"]].copy()
-    view[["model", "edge"]] *= 100
-    st.dataframe(view, hide_index=True, column_config={
-        "start": st.column_config.DatetimeColumn("start (UTC)", format="MM-DD HH:mm"),
-        "price": st.column_config.NumberColumn(format="%.2f"),
-        "model": st.column_config.NumberColumn("model %", format="%.1f"),
-        "edge": st.column_config.NumberColumn("edge %", format="%.1f"),
-        "spread": st.column_config.NumberColumn(format="%.2f"),
-        "stake_usd": st.column_config.NumberColumn("max stake $", format="%.2f"),
-        "url": st.column_config.LinkColumn("market", display_text="open")})
+@st.cache_data(ttl=120, show_spinner="Scanning Polymarket...")
+def scan():
+    return s.scan(models(), s.fetch_events())
 
 st.title("⚽ Football Value Scanner")
-with st.sidebar:
-    codes = st.multiselect("Leagues", list(NAMES), list(NAMES), format_func=NAMES.get)
-    days = st.slider("Days ahead", 1, 14, 7)
-    min_edge = st.slider("Min edge (%)", 0, 20, 5) / 100
-    max_spread = st.slider("Max spread (¢)", 1, 15, 4) / 100
-    bankroll = st.number_input("Bankroll ($)", min_value=0.0, value=100.0, step=50.0)
-    if st.button("Refresh data"):
-        st.cache_data.clear()
+c = st.columns(4)
+days = c[0].slider("Days ahead", 1, 14, 7)
+min_edge = c[1].slider("Min edge (%)", 0, 20, 5) / 100
+max_spread = c[2].slider("Max spread (¢)", 1, 15, 4) / 100
+bankroll = c[3].number_input("Bankroll ($)", min_value=0.0, value=100.0, step=50.0)
+c = st.columns([3, 3, 1])
+types = c[0].multiselect("Market types", TYPES, TYPES)
+league_box = c[1].empty()
+only_value = c[2].checkbox("Value only")
+if c[2].button("Refresh"):
+    st.cache_data.clear()
 
-rows, errors = scan(tuple(codes))
-for e in errors:
-    st.error(e)
-picks_tab, all_tab, rating_tab = st.tabs(["Value picks", "All markets", "Team ratings"])
+try:
+    matches, bets, unmatched = scan()
+except Exception as ex:
+    st.error(f"Scan failed: {ex!r}")
+    st.stop()
+if not matches:
+    st.info("No comparable matches found.")
+    st.stop()
 
+leagues = sorted({m["league"] for m in matches})
+chosen = league_box.multiselect("Leagues (empty = all)", leagues) or leagues
+end = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=days)
+keep = lambda x: x["league"] in chosen and x["start"] <= end
+good = sorted((b for b in bets if keep(b) and b["type"] in types and b["edge"] >= min_edge
+               and b["spread"] <= max_spread + 1e-9), key=lambda b: -b["edge"])
+best = {}
+for b in good:
+    best.setdefault(b["match"], b)
+
+rows = []
+for m in filter(keep, matches):
+    b = best.get(m["match"])
+    if only_value and not b:
+        continue
+    rows.append({"start": m["start"], "league": m["league"], "match": m["match"],
+                 **{f"{k} {v}": m.get(f"{k} {v}") for v in ("price", "model") for k in ("home", "draw", "away")},
+                 "best bet": f"{b['type']} · {b['bet']}" if b else "—",
+                 "at": b["price"] if b else None, "edge": b["edge"] if b else None,
+                 "max stake $": b["stake"] * bankroll if b else None,
+                 "data teams": m["data teams"], "url": b["url"] if b else m["url"]})
+
+def show(data):
+    df = pd.DataFrame(data)
+    cfg = {"start": st.column_config.DatetimeColumn("start (UTC)", format="MM-DD HH:mm"),
+           "url": st.column_config.LinkColumn("market", display_text="open")}
+    for col in df.columns:
+        if col.endswith("model") or col == "edge":
+            df[col] = df[col] * 100
+            cfg[col] = st.column_config.NumberColumn(col + " %", format="%.1f")
+        elif col.endswith("price") or col in ("at", "spread", "max stake $"):
+            cfg[col] = st.column_config.NumberColumn(format="%.2f")
+    st.dataframe(df, hide_index=True, column_config=cfg)
+
+st.subheader(f"Matches ({len(rows)})")
 if rows:
-    df = pd.DataFrame(rows)
-    df = df[df["start"] <= pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=days)].copy()
-    df["stake_usd"] = df["stake"].clip(lower=0) * bankroll
-    df = df.sort_values("edge", ascending=False)
-    picks = df[(df["edge"] >= min_edge) & (df["spread"] <= max_spread + 1e-9)]
-    picks = picks.drop_duplicates("match")
-    with picks_tab:
-        if picks.empty:
-            st.info("No value bet with these settings.")
-        else:
-            if (picks["edge"] > s.MAX_EDGE).any():
-                st.warning(f"Edges above {s.MAX_EDGE:.0%} often mean missing news or model error.")
-            table(picks)
-            st.download_button("Download CSV (paper-trade log)", picks.to_csv(index=False),
-                               "picks.csv", "text/csv")
-    with all_tab:
-        table(df)
+    rows.sort(key=lambda r: -1 if r["edge"] is None else r["edge"], reverse=True)
+    show(rows)
+st.subheader(f"All value bets ({len(good)})")
+if good:
+    if good[0]["edge"] > s.MAX_EDGE:
+        st.warning("Edges above 15% usually mean missing news, model error or a wrong team match.")
+    st.caption("Bets on the same match are correlated: pick one, do not stack them.")
+    show([{k: v for k, v in b.items() if k != "stake"} | {"max stake $": b["stake"] * bankroll} for b in good])
+    st.download_button("Download CSV", pd.DataFrame(good).to_csv(index=False), "picks.csv", "text/csv")
 else:
-    picks_tab.info("No markets found.")
-
-with rating_tab:
-    if codes:
-        code = st.selectbox("League", codes, format_func=NAMES.get)
-        try:
-            m = model_for(s.LEAGUES[code])
-            st.caption("Attack: higher is better. Defence: lower is better.")
-            st.dataframe(pd.DataFrame({"team": list(m["att"]), "attack": list(m["att"].values()),
-                "defence": [m["dfn"][t] for t in m["att"]], "games": [m["games"][t] for t in m["att"]]})
-                .sort_values("attack", ascending=False), hide_index=True)
-        except Exception as ex:
-            st.error(repr(ex))
+    st.info("No value bet with these filters.")
+with st.expander(f"Matches without external data ({len(unmatched)})"):
+    st.write(sorted(unmatched))
