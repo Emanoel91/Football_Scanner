@@ -6,10 +6,12 @@ import csv, io, json, math, re, unicodedata
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import requests
+from concurrent.futures import ThreadPoolExecutor
 
 GAMMA = "https://gamma-api.polymarket.com"
-# Polymarket sport code -> football-data.co.uk division (check with /sports)
-LEAGUES = {"epl": "E0", "lal": "SP1", "bun": "D1", "sea": "I1", "fl1": "F1"}
+# football-data.co.uk divisions
+MAIN = "E0 E1 E2 E3 EC SC0 SC1 SC2 SC3 D1 D2 I1 I2 SP1 SP2 F1 F2 N1 B1 P1 T1 G1".split()
+EXTRA = "ARG AUT BRA CHN DNK FIN IRL JPN MEX NOR POL ROU RUS SWE SWZ USA".split()
 SEASONS = ["2526", "2627"]
 DAYS_AHEAD = 7
 MIN_EDGE = 0.05      # model probability minus total cost
@@ -48,20 +50,6 @@ def match_team(name, teams):
     best = max(teams, key=score)
     return best if score(best) >= 0.8 else None
 
-def load_results(div):
-    rows = []
-    for season in SEASONS:
-        url = f"https://www.football-data.co.uk/mmz4281/{season}/{div}.csv"
-        r = requests.get(url, timeout=30)
-        r.raise_for_status()
-        for x in csv.DictReader(io.StringIO(r.content.decode("utf-8-sig", "ignore"))):
-            if not x.get("FTHG"):
-                continue
-            fmt = "%d/%m/%Y" if len(x["Date"]) == 10 else "%d/%m/%y"
-            d = datetime.strptime(x["Date"], fmt)
-            rows.append((d, x["HomeTeam"], x["AwayTeam"], int(x["FTHG"]), int(x["FTAG"])))
-    return rows
-
 def fit(rows):
     """Time-weighted Poisson attack/defence ratings."""
     now = datetime.now()
@@ -86,19 +74,122 @@ def fit(rows):
     games = {t: sum(t in r[1:3] for r in data) for t in teams}
     return {"att": att, "dfn": dfn, "mh": mh, "ma": ma, "games": games}
 
-def probs(m, home, away):
+def parse_date(s):
+    return datetime.strptime(s, "%d/%m/%Y" if len(s) == 10 else "%d/%m/%y")
+
+def read_csv(url):
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    return list(csv.DictReader(io.StringIO(r.content.decode("utf-8-sig", "ignore"))))
+
+def load_league(code):
+    """Returns (full-time rows, half-time rows) as (date, home, away, hg, ag)."""
+    base, ft, ht = "https://www.football-data.co.uk/", [], []
+    if code in MAIN:
+        for season in SEASONS:
+            for x in read_csv(f"{base}mmz4281/{season}/{code}.csv"):
+                if x.get("FTHG"):
+                    key = (parse_date(x["Date"]), x["HomeTeam"], x["AwayTeam"])
+                    ft.append((*key, int(x["FTHG"]), int(x["FTAG"])))
+                    if x.get("HTHG"):
+                        ht.append((*key, int(x["HTHG"]), int(x["HTAG"])))
+    else:
+        since = datetime.now() - timedelta(days=730)
+        for x in read_csv(f"{base}new/{code}.csv"):
+            if x.get("HG") and parse_date(x["Date"]) > since:
+                ft.append((parse_date(x["Date"]), x["Home"], x["Away"], int(x["HG"]), int(x["AG"])))
+    return ft, ht
+
+def load_models():
+    def one(code):
+        try:
+            ft, ht = load_league(code)
+            return code, {"ft": fit(ft), "ht": fit(ht) if ht else None}
+        except Exception as ex:
+            print(f"{code}: {ex!r}")
+            return code, None
+    with ThreadPoolExecutor(8) as pool:
+        return {c: m for c, m in pool.map(one, MAIN + EXTRA) if m}
+
+def find_league(names, models):
+    """Both teams must be found in the same league."""
+    best = None
+    for code, m in models.items():
+        teams = [match_team(n, m["ft"]["att"]) for n in names]
+        if all(teams) and teams[0] != teams[1]:
+            score = sum(SequenceMatcher(None, norm(n), norm(t)).ratio() for n, t in zip(names, teams))
+            if not best or score > best[0]:
+                best = (score, code, teams)
+    return best[1:] if best else None
+
+def matrix(m, home, away, rho):
     lh = m["mh"] * m["att"][home] * m["dfn"][away]
     la = m["ma"] * m["att"][away] * m["dfn"][home]
     pois = lambda k, l: math.exp(-l) * l ** k / math.factorial(k)
-    out = {"home": 0.0, "draw": 0.0, "away": 0.0}
+    out = {}
     for i in range(11):
         for j in range(11):
-            p = pois(i, lh) * pois(j, la)
-            tau = {(0, 0): 1 - lh * la * RHO, (0, 1): 1 + lh * RHO,
-                   (1, 0): 1 + la * RHO, (1, 1): 1 - RHO}.get((i, j), 1)
-            out["home" if i > j else "draw" if i == j else "away"] += p * tau
+            tau = {(0, 0): 1 - lh * la * rho, (0, 1): 1 + lh * rho,
+                   (1, 0): 1 + la * rho, (1, 1): 1 - rho}.get((i, j), 1)
+            out[i, j] = pois(i, lh) * pois(j, la) * tau
     s = sum(out.values())
     return {k: v / s for k, v in out.items()}
+
+def chance(grid, cond):
+    return sum(p for (i, j), p in grid.items() if cond(i, j))
+
+def side_of(label, names):
+    """0 = home, 1 = away, None = unknown. Works on Polymarket's own names."""
+    text = f" {norm(label)} "
+    hits = [i for i, n in enumerate(names) if f" {norm(n)} " in text]
+    return hits[0] if len(hits) == 1 else None
+
+def price_market(mk, names, ft, ht):
+    """(type, label of first outcome, its model probability) or None."""
+    kind = (mk.get("sportsMarketType") or "").lower()
+    label = mk.get("groupItemTitle") or ""
+    text = f"{label} {mk.get('question', '')}"
+    outcomes = mk.get("outcomes") or "[]"
+    outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
+    if any(w in kind for w in ("corner", "exact", "player", "second_half")):
+        return None
+    half = "half" in kind
+    if kind == "moneyline" or (half and any(w in kind for w in ("result", "moneyline", "winner"))):
+        grid = ht if half else ft
+        if grid is None:
+            return None
+        side = side_of(label, names)
+        if label.lower().startswith("draw"):
+            cond, name = (lambda i, j: i == j), "Draw"
+        elif side == 0:
+            cond, name = (lambda i, j: i > j), names[0]
+        elif side == 1:
+            cond, name = (lambda i, j: i < j), names[1]
+        else:
+            return None
+        return ("Half-time" if half else "1X2"), name, chance(grid, cond)
+    if half:
+        return None
+    if "both_teams" in kind or "btts" in kind:
+        return "BTTS", "BTTS", chance(ft, lambda i, j: i > 0 and j > 0)
+    line = mk.get("line")
+    if line is None or abs(float(line) % 1) != 0.5 or len(outcomes) != 2:
+        return None
+    line = float(line)
+    if "spread" in kind:
+        side = side_of(outcomes[0], names)
+        if side is None:
+            return None
+        sign = 1 if side == 0 else -1
+        return "Spread", f"{outcomes[0]} {line:+}", chance(ft, lambda i, j: sign * (i - j) + line > 0)
+    if "total" in kind and outcomes[0].lower() == "over":
+        if "team" in kind:
+            side = side_of(text, names)
+            if side is None:
+                return None
+            return "Team total", f"{names[side]} over {abs(line)}", chance(ft, lambda i, j: (i, j)[side] > abs(line))
+        return "Total", f"Over {line}", chance(ft, lambda i, j: i + j > line)
+    return None
 
 def get(path, **params):
     r = requests.get(GAMMA + path, params=params, timeout=30)
@@ -113,80 +204,99 @@ def parse_time(s):
         s += ":00"
     return datetime.fromisoformat(s)
 
-def evaluate(event, model):
-    title = re.split(r" - |: ", event.get("title", ""))[0]
-    parts = re.split(r"\s+vs\.?\s+", title)
-    if len(parts) != 2:
-        return []
-    markets = [x for x in event.get("markets", [])
-               if x.get("sportsMarketType") == "moneyline" and not x.get("closed")]
-    if not markets:
-        return []
-    home, away = (match_team(p, model["att"]) for p in parts)
-    if not home or not away or min(model["games"][home], model["games"][away]) < MIN_GAMES:
-        print(f"  skipped (name/data): {title}")
-        return []
-    p = probs(model, home, away)
-    now, picks = datetime.now(timezone.utc), []
-    for mk in markets:
-        start = parse_time(mk.get("gameStartTime") or event.get("startTime"))
-        if not start or not now < start < now + timedelta(days=DAYS_AHEAD):
+def fetch_events():
+    events, now = [], datetime.now(timezone.utc)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    for offset in range(0, 5000, 100):
+        try:
+            page = get("/events", tag_slug="soccer", closed="false", limit=100, offset=offset,
+                       end_date_min=now.strftime(fmt),
+                       end_date_max=(now + timedelta(days=DAYS_AHEAD + 1)).strftime(fmt))
+        except Exception:
+            if not events:
+                raise
+            print("Event list is incomplete.")
+            break
+        events += page
+        if len(page) < 100:
+            break
+    return events
+
+def scan(models, events):
+    """Returns (matches, bets, unmatched titles)."""
+    games = {}
+    for e in events:
+        title = re.split(r" - ", e.get("title", ""))[0]
+        if len(re.split(r"\s+vs\.?\s+", title)) == 2:
+            games.setdefault(title, []).append(e)
+    matches, bets, unmatched = [], [], []
+    now = datetime.now(timezone.utc)
+    for title, group in games.items():
+        names = re.split(r"\s+vs\.?\s+", title)
+        excluded = re.search(r"\b(W|WFC|Women|Femenino|U\d\d|II)\b", title)
+        found = None if excluded else find_league(names, models)
+        if not found:
+            unmatched.append(title)
             continue
-        label = mk.get("groupItemTitle") or ""
-        if label.lower().startswith("draw"):
-            side = "draw"
-        else:
-            team = match_team(label, model["att"]) if label else None
-            side = "home" if team == home else "away" if team == away else None
-        bid, ask = mk.get("bestBid"), mk.get("bestAsk")
-        if not side or not bid or not ask or ask - bid > MAX_SPREAD:
+        code, (h, a) = found
+        model = models[code]
+        if min(model["ft"]["games"][h], model["ft"]["games"][a]) < MIN_GAMES:
+            unmatched.append(title)
             continue
-        rate = (mk.get("feeSchedule") or {}).get("rate", 0.05) if mk.get("feesEnabled") else 0
-        # buying NO costs 1 - best YES bid
-        for bet, price, q in (("YES", float(ask), p[side]), ("NO", 1 - float(bid), 1 - p[side])):
-            cost = price + rate * price * (1 - price)
-            edge = q - cost
-            if edge >= MIN_EDGE and 0.15 <= price <= 0.85:
-                kelly = edge / (1 - cost) / 4  # quarter Kelly
-                picks.append({"edge": edge, "match": title, "start": start,
-                              "bet": f"{bet} on {label}", "price": price, "model": q, "spread": float(ask) - float(bid),
-                              "stake": min(kelly, 0.03), "url": "https://polymarket.com/event/" + event["slug"]})
-    return picks
+        ft = matrix(model["ft"], h, a, RHO)
+        ht = matrix(model["ht"], h, a, 0) if model["ht"] and h in model["ht"]["att"] and a in model["ht"]["att"] else None
+        row = {"match": title, "league": code, "data teams": f"{h} / {a}", "start": None,
+               "url": "https://polymarket.com/event/" + min((e["slug"] for e in group), key=len)}
+        for e in group:
+            for mk in e.get("markets", []):
+                start = parse_time(mk.get("gameStartTime") or e.get("startTime"))
+                bid, ask = mk.get("bestBid"), mk.get("bestAsk")
+                if mk.get("closed") or not start or not now < start < now + timedelta(days=DAYS_AHEAD):
+                    continue
+                priced = price_market(mk, names, ft, ht)
+                if not priced:
+                    continue
+                kind, label, q = priced
+                row["start"] = start
+                if kind == "1X2" and ask:
+                    key = "draw" if label == "Draw" else "home" if label == names[0] else "away"
+                    row[f"{key} price"], row[f"{key} model"] = float(ask), q
+                if not bid or not ask:
+                    continue
+                rate = (mk.get("feeSchedule") or {}).get("rate", 0.05) if mk.get("feesEnabled") else 0
+                # buying the second outcome (NO / Under / other team) costs 1 - best bid
+                for first, price, p in ((True, float(ask), q), (False, 1 - float(bid), 1 - q)):
+                    cost = price + rate * price * (1 - price)
+                    if not 0.15 <= price <= 0.85:
+                        continue
+                    if kind in ("1X2", "Half-time", "BTTS"):
+                        bet = f"{'YES' if first else 'NO'}: {label}"
+                    elif first:
+                        bet = label
+                    elif kind == "Spread":
+                        outcomes = mk["outcomes"]
+                        outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
+                        bet = f"{outcomes[1]} {-float(mk['line']):+}"
+                    else:
+                        bet = label.replace("over", "under").replace("Over", "Under")
+                    bets.append({"match": title, "league": code, "start": start, "type": kind,
+                                 "bet": bet, "price": price, "model": p, "edge": p - cost,
+                                 "spread": float(ask) - float(bid),
+                                 "stake": min(max(p - cost, 0) / (1 - cost) / 4, 0.03),
+                                 "url": "https://polymarket.com/event/" + e["slug"]})
+        if row["start"]:
+            matches.append(row)
+    return matches, bets, unmatched
 
 def main():
-    sports = {s["sport"]: s for s in get("/sports")}
-    picks = []
-    for code, div in LEAGUES.items():
-        if code not in sports:
-            print(f"{code}: not found. Available: {sorted(sports)}")
-            continue
-        print(f"Scanning {code}...")
-        try:
-            model = fit(load_results(div))
-            events, offset = [], 0
-            while True:
-                page = get("/events", series_id=sports[code]["series"], closed="false",
-                           limit=100, offset=offset)
-                events += page
-                offset += len(page)
-                if len(page) < 100:
-                    break
-            for e in events:
-                picks += evaluate(e, model)
-        except Exception as ex:
-            print(f"  error: {ex}")
-    if not picks:
-        print("\nNo value bet found. Doing nothing is a valid result.")
-        return
+    matches, bets, unmatched = scan(load_models(), fetch_events())
+    picks = sorted((b for b in bets if b["edge"] >= MIN_EDGE and b["spread"] <= MAX_SPREAD), key=lambda b: -b["edge"])
     seen = set()
-    for x in sorted(picks, key=lambda x: -x["edge"]):
-        if x["match"] in seen:  # one bet per match
-            continue
-        seen.add(x["match"])
-        flag = "  [CHECK NEWS: edge unusually large]" if x["edge"] > MAX_EDGE else ""
-        print(f"\n{x['match']}  ({x['start']:%Y-%m-%d %H:%M} UTC){flag}\n"
-              f"  {x['bet']}: price {x['price']:.2f} | model {x['model']:.2f} | edge {x['edge']:.1%}\n"
-              f"  max stake {x['stake']:.1%} of bankroll\n  {x['url']}")
+    for b in picks:
+        if b["match"] not in seen:
+            seen.add(b["match"])
+            print(f"{b['match']} | {b['bet']} @ {b['price']:.2f} | edge {b['edge']:.1%} | {b['url']}")
+    print(f"{len(matches)} matches compared, {len(unmatched)} without data, {len(seen)} with value.")
 
 if __name__ == "__main__":
     main()
