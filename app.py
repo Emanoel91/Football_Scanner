@@ -6,15 +6,16 @@ import indicators as ind
 
 st.set_page_config(page_title="Football Value Scanner", page_icon="⚽", layout="wide")
 s.DAYS_AHEAD = 14  # fetch window; narrowed by the filter below
+MODEL_VERSION = 2
 TYPES = ["1X2", "Spread", "Total", "Half-time", "BTTS", "Team total"]
 
 @st.cache_resource(ttl=6 * 3600, show_spinner="Loading league data...")
-def models():
+def models(version):  # bump MODEL_VERSION when the model structure changes
     return s.load_models()
 
 @st.cache_data(ttl=120, show_spinner="Scanning Polymarket...")
 def scan(weights):
-    return s.scan(models(), s.fetch_events(), dict(weights))
+    return s.scan(models(MODEL_VERSION), s.fetch_events(), dict(weights))
 
 st.title("⚽ Football Value Scanner")
 c = st.columns(4)
@@ -28,6 +29,7 @@ league_box = c[1].empty()
 only_value = c[2].checkbox("Value only")
 if c[2].button("Refresh"):
     st.cache_data.clear()
+    st.cache_resource.clear()
 
 with st.expander("Indicator weights (0 = off, not backtested)"):
     cols = st.columns(len(ind.WEIGHTS))
